@@ -1,4 +1,8 @@
 #include "./nvme.h"
+#include "zns/zns.h"
+#include "zns/zftl.h"
+#include "zns/zstd.h"
+
 
 static uint16_t nvme_io_cmd(FemuCtrl *n, NvmeCmd *cmd, NvmeRequest *req);
 
@@ -253,6 +257,7 @@ uint16_t nvme_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd, NvmeRequest *req)
     int ret;
 
     req->is_write = (rw->opcode == NVME_CMD_WRITE) ? 1 : 0;
+    //req->is_compress = (rw->opcode == NVME_CMD_WRITE) ? 3 : 0;
 
     err = femu_nvme_rw_check_req(n, ns, cmd, req, slba, elba, nlb, ctrl,
                                  data_size, meta_size);

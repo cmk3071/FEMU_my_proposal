@@ -1,17 +1,17 @@
 #include "./zns.h"
 
 #define MIN_DISCARD_GRANULARITY     (4 * KiB)
-#define NVME_DEFAULT_ZONE_SIZE      (128 * MiB)
+#define NVME_DEFAULT_ZONE_SIZE      (64 * MiB)
 #define NVME_DEFAULT_MAX_AZ_SIZE    (128 * KiB)
 
-static inline uint32_t zns_zone_idx(NvmeNamespace *ns, uint64_t slba)
+inline uint32_t zns_zone_idx(NvmeNamespace *ns, uint64_t slba)
 {
     FemuCtrl *n = ns->ctrl;
 
     return (n->zone_size_log2 > 0 ? slba >> n->zone_size_log2 : slba / n->zone_size);
 }
 
-static inline NvmeZone *zns_get_zone_by_slba(NvmeNamespace *ns, uint64_t slba)
+inline NvmeZone *zns_get_zone_by_slba(NvmeNamespace *ns, uint64_t slba)
 {
     FemuCtrl *n = ns->ctrl;
     uint32_t zone_idx = zns_zone_idx(ns, slba);
@@ -429,19 +429,77 @@ static uint16_t zns_auto_open_zone(NvmeNamespace *ns, NvmeZone *zone)
     return status;
 }
 
-static void zns_finalize_zoned_write(NvmeNamespace *ns, NvmeRequest *req, bool failed)
+static int zns_get_wcidx(struct zns_ssd* zns)
+{
+    int i;
+    for(i = 0;i < zns->cache.num_wc;i++)
+    {
+        if(zns->cache.write_cache[i].sblk==zns->active_zone)
+        {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void zns_finalize_zoned_write(struct zns_ssd *zns,NvmeNamespace *ns, NvmeRequest *req, bool failed)
 {
     NvmeRwCmd *rw = (NvmeRwCmd *)&req->cmd;
     NvmeZone *zone;
     NvmeZonedResult *res = (NvmeZonedResult *)&req->cqe;
     uint64_t slba;
     uint32_t nlb;
+    int wcidx = zns_get_wcidx(zns);
 
     slba = le64_to_cpu(rw->slba);
     nlb = le16_to_cpu(rw->nlb) + 1;
     zone = zns_get_zone_by_slba(ns, slba);
-
-    zone->d.wp += nlb;
+    
+    // zone->d.wcnt += nlb;
+    // if(zone->d.wcnt./%32==0){
+    //     zone->d.wp += 16;
+    // }
+    // femu_log("zns_finalize init\tslba:%lu\tflush:%d\tscheme:%u\n",slba,zns->cache.write_cache[wcidx].flush,zns->cache.write_cache[wcidx].comp_scheme);
+    // femu_log("WP:%lu\n",zone->d.wp);                
+    // femu_log("w_ptr:%lu\n",zone->w_ptr);
+    if(zns->cache.write_cache[wcidx].flush){
+    // if((slba+1)/128==0){
+        switch (zns->cache.write_cache[wcidx].comp_scheme) {
+        case COMPACTION:
+            // femu_log("cache used:%lu cap: %lu\n",zns->cache.write_cache[wcidx].used,zns->cache.write_cache[wcidx].cap);
+            //zone->d.wp += 64;
+            //femu_log("WP:%lu\n",zone->d.wp);                
+            // femu_log("w_ptr:%lu\n",zone->w_ptr);
+            //zns->cache.write_cache[wcidx].flush = false;
+            zone->d.wp += 0;
+            break;
+        case RE_ORDERING:
+            /* code */
+            //femu_log("cache used:%lu cap: %lu\n",zns->cache.write_cache[wcidx].used,zns->cache.write_cache[wcidx].cap);
+            // if(zns->cache.write_cache[wcidx].flush){
+            //     zone->d.wp += 64;
+            //     femu_log("d.wp:%lu\n",zone->d.wp);
+            //     femu_log("w_ptr:%lu\n",zone->w_ptr);
+            //     zns->cache.write_cache[wcidx].flush = false;
+            // }
+            // else
+            //     zone->d.wp += 0;
+            zone->d.wp += 0;
+            break;
+        case ONLY_COMPRESS:
+            zone->d.wp += 0;
+            break;   
+        case NON_COMPRESS:
+            zone->d.wp += 0;
+            break;        
+        default: 
+            zone->d.wp += nlb/2;
+            break;
+        } 
+    }
+    //femu_log("WP:%lu\n",zone->d.wp);
+    // femu_log("is flush?:%d\n",req->is_flush);
+    //femu_log("comp mode:%u\n",req->is_compress);
 
     if (failed) {
         res->slba = 0;
@@ -475,12 +533,47 @@ static inline uint64_t zone_slba(FemuCtrl *n, uint32_t zone_idx)
     return (zone_idx) * n->zone_size;
 }
 
-static uint64_t zns_advance_zone_wp(NvmeNamespace *ns, NvmeZone *zone, uint32_t nlb)
+static uint64_t zns_advance_zone_wp(NvmeNamespace *ns, NvmeZone *zone, uint32_t nlb, struct zns_ssd *zns)
 {
     uint64_t result = zone->w_ptr;
     uint8_t zs;
+    // int wcidx = zns_get_wcidx(zns);
+    // if(zns->cache.write_cache[wcidx].flush){
+    //     switch (zns->cache.write_cache[wcidx].comp_scheme) {
+    //     case COMPACTION:
+    //         femu_log("cache used:%lu cap: %lu\n",zns->cache.write_cache[wcidx].used,zns->cache.write_cache[wcidx].cap);
+    //         zone->w_ptr += 64;
+    //         // femu_log("WP:%lu\n",zone->d.wp);                
+    //         // femu_log("w_ptr:%lu\n",zone->w_ptr);
+    //         zns->cache.write_cache[wcidx].flush = false;
 
+    //         break;
+    //     case RE_ORDERING:
+    //         /* code */
+    //         //femu_log("cache used:%lu cap: %lu\n",zns->cache.write_cache[wcidx].used,zns->cache.write_cache[wcidx].cap);
+    //         if(zns->cache.write_cache[wcidx].flush){
+    //             zone->w_ptr += 64;
+    //             femu_log("d.wp:%lu\n",zone->d.wp);
+    //             femu_log("w_ptr:%lu\n",zone->w_ptr);
+    //             zns->cache.write_cache[wcidx].flush = false;
+    //         }
+    //         else
+    //             zone->w_ptr += 0;
+    //         break;
+    //     case ONLY_COMPRESS:
+    //         zone->w_ptr += 0;
+    //         break;   
+    //     case NON_COMPRESS:
+    //         zone->w_ptr += 0;
+    //         break;        
+    //     default: 
+    //         zone->w_ptr += nlb/2;
+    //         break;
+    //     } 
+    // }
+    // else
     zone->w_ptr += nlb;
+    // femu_log("w_ptr__:%lu\n",zone->w_ptr);
 
     if (zone->w_ptr < zns_zone_wr_boundary(zone)) {
         zs = zns_get_zone_state(zone);
@@ -845,7 +938,8 @@ static uint16_t zns_nvme_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     NvmeZonedResult *res = (NvmeZonedResult *)&req->cqe;
     assert(n->zoned);
     req->is_write = (rw->opcode == NVME_CMD_WRITE) ? 1 : 0;
-
+    //req->is_compress = (rw->opcode == NVME_CMD_WRITE) ? 3 : 0;
+   
     status = nvme_check_mdts(n, data_size);
     if (status) {
         goto err;
@@ -858,6 +952,9 @@ static uint16_t zns_nvme_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
 
     if(req->is_write)
     {
+        // femu_log("[WRITE] slba: %lu, nlb: %u\n", slba, nlb);
+        // femu_log("[WRITE] zone idx: %u\n", zns_zone_idx(ns, slba));
+
         zone = zns_get_zone_by_slba(ns, slba);
         status = zns_check_zone_write(n, ns, zone, slba, nlb, append);
         if (status) {
@@ -873,7 +970,7 @@ static uint16_t zns_nvme_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
              }
              slba = zone->w_ptr;
         }
-        res->slba = zns_advance_zone_wp(ns, zone, nlb);
+        res->slba = zns_advance_zone_wp(ns, zone, nlb, n->zns);
     }
     else
     {
@@ -907,7 +1004,7 @@ static uint16_t zns_nvme_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
 
     if(req->is_write)
     {
-        zns_finalize_zoned_write(ns, req, false);
+        zns_finalize_zoned_write(n->zns,ns, req, false);
     }
 
     n->zns->active_zone = zns_zone_idx(ns,slba);
@@ -1171,8 +1268,10 @@ static uint16_t zns_io_cmd(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
     switch (cmd->opcode) {
     case NVME_CMD_READ:
     case NVME_CMD_WRITE:
+        // femu_log("write\n");
         return zns_nvme_rw(n, ns, cmd, req,false);
     case NVME_CMD_ZONE_APPEND:
+        // femu_log("append\n");
         return zns_nvme_rw(n, ns, cmd, req,true);
     case NVME_CMD_ZONE_MGMT_SEND:
         return zns_zone_mgmt_send(n, req);
@@ -1251,6 +1350,7 @@ static void zns_init_params(FemuCtrl *n)
     id_zns->num_page = n->ns_size/ZNS_PAGE_SIZE/(id_zns->num_ch*id_zns->num_lun*id_zns->num_blk);
     id_zns->lbasz = 1 << zns_ns_lbads(&n->namespaces[0]);
     id_zns->flash_type = n->zns_params.zns_flash_type;
+    id_zns->num_zone = n->num_zones;
 
     id_zns->ch = g_malloc0(sizeof(struct zns_ch) * id_zns->num_ch);
     for (i =0; i < id_zns->num_ch; i++) {
@@ -1259,6 +1359,7 @@ static void zns_init_params(FemuCtrl *n)
 
     id_zns->wp.ch = 0;
     id_zns->wp.lun = 0;
+    id_zns->wp.pl = 0;
 
     //Misao: init mapping table
     id_zns->l2p_sz = n->ns_size/LOGICAL_PAGE_SIZE;
@@ -1268,24 +1369,28 @@ static void zns_init_params(FemuCtrl *n)
     }
 
     //Misao: init sram
-    id_zns->program_unit = ZNS_PAGE_SIZE*id_zns->flash_type*2; //PAGE_SIZE*flash_type*2 planes
+    id_zns->program_unit = ZNS_PAGE_SIZE*id_zns->flash_type*2*4; //PAGE_SIZE*flash_type*2 planes * 4LPAGE=1PPAGE
     id_zns->stripe_unit = id_zns->program_unit*id_zns->num_ch*id_zns->num_lun;
-    id_zns->cache.num_wc = ZNS_DEFAULT_NUM_WRITE_CACHE;
+    // id_zns->cache.num_wc = id_zns->num_zone;
+    id_zns->cache.num_wc = id_zns->num_ch*id_zns->num_lun;
     id_zns->cache.write_cache = g_malloc0(sizeof(struct zns_write_cache) * id_zns->cache.num_wc);
     for(i =0; i < id_zns->cache.num_wc; i++)
     {
         id_zns->cache.write_cache[i].sblk = i;
         id_zns->cache.write_cache[i].used = 0;
-        id_zns->cache.write_cache[i].cap = (id_zns->stripe_unit/LOGICAL_PAGE_SIZE);
+        //id_zns->cache.write_cache[i].cap = (id_zns->stripe_unit/LOGICAL_PAGE_SIZE);
+        id_zns->cache.write_cache[i].cap = (id_zns->program_unit/LOGICAL_PAGE_SIZE);
         id_zns->cache.write_cache[i].lpns = g_malloc0(sizeof(uint64_t) * id_zns->cache.write_cache[i].cap);
     }
+
+    
 
     femu_log("===========================================\n");
     femu_log("|        ZMS HW Configuration()           |\n");      
     femu_log("===========================================\n");
     femu_log("|\tnchnl\t: %lu\t|\tchips per chnl\t: %lu\t|\tplanes per chip\t: %lu\t|\tblks per plane\t: %lu\t|\tpages per blk\t: %lu\t|\n",id_zns->num_ch,id_zns->num_lun,id_zns->num_plane,id_zns->num_blk,id_zns->num_page);
     //femu_log("|\tl2p sz\t: %lu\t|\tl2p cache sz\t: %u\t|\n",id_zns->l2p_sz,id_zns->cache.num_l2p_ent);
-    femu_log("|\tprogram unit\t: %lu KiB\t|\tstripe unit\t: %lu KiB\t|\t# of write caches\t: %u\t|\t size of write caches (4KiB)\t: %lu\t|\n",id_zns->program_unit/(KiB),id_zns->stripe_unit/(KiB),id_zns->cache.num_wc,(id_zns->stripe_unit/LOGICAL_PAGE_SIZE));
+    femu_log("|\tprogram unit\t: %lu KiB\t|\tstripe unit\t: %lu KiB\t|\t# of write caches\t: %u\t|\t size of write caches (4KiB)\t: %lu\t|\n",id_zns->program_unit/(KiB),id_zns->stripe_unit/(KiB),id_zns->cache.num_wc,(id_zns->program_unit/LOGICAL_PAGE_SIZE));
     femu_log("===========================================\n"); 
 
     //Misao: use average read latency
@@ -1359,6 +1464,7 @@ static void zns_init(FemuCtrl *n, Error **errp)
     }
 
     zns_init_zone_identify(n, ns, 0);
+
 }
 
 static void zns_exit(FemuCtrl *n)

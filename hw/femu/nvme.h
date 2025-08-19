@@ -991,6 +991,10 @@ typedef struct NvmeRequest {
     /* ZNS */
     void                    *opaque;
 
+    /*Comp-ZNS*/
+    u_int8_t    is_compress;
+    u_int8_t    is_decompress;
+    //u_int64_t   compressed_size;
     /* position in the priority queue for delay emulation */
     size_t                  pos;
 } NvmeRequest;
@@ -1169,7 +1173,7 @@ typedef struct ZNSCtrlParams {
     uint8_t  zns_num_ch;
     uint8_t  zns_num_lun;
     uint8_t  zns_num_plane;
-    uint8_t  zns_num_blk;
+    uint16_t  zns_num_blk;
     int zns_flash_type;
 } ZNSCtrlParams;
 

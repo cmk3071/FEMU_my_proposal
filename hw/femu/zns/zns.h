@@ -3,18 +3,25 @@
 
 #define SPG_BITS    (2)
 #define PG_BITS     (16)
-#define BLK_BITS    (32)
-#define PL_BITS     (1)
+#define BLK_BITS    (64)
+#define PL_BITS     (2)
 #define FC_BITS     (2)
-#define CH_BITS     (1)
+#define CH_BITS     (3)
+
+#define NON_COMPRESS    (0)
+#define ONLY_COMPRESS   (1)
+#define RE_ORDERING     (2)
+#define COMPACTION      (3)
+#define HARD_COMPACTION (4)
+#define HARD_REORDERING (5)
 
 #include "../nvme.h"
 #include "zftl.h"
 
 #define LOGICAL_PAGE_SIZE (4*KiB)
 #define ZNS_PAGE_SIZE (16*KiB)
-#define ZNS_DEFAULT_NUM_WRITE_CACHE (3)
-#define ZNS_DEFAULT_L2P_CACHE_SIZE (1*MiB)
+#define ZNS_DEFAULT_NUM_WRITE_CACHE (4)
+#define ZNS_DEFAULT_L2P_CACHE_SIZE (16*KiB)
 
 //chunk size = 4MiB = 256*16KiB
 #define ZNS_LOG_CHUNK_SIZE (8)
@@ -31,8 +38,8 @@
  * qlc: two-step program, plat_us = 2×1e6×PageSize×4÷(ProgramThroughput/# of planes) [ISSCC 2024] A 280-Layer 1Tb 4b/cell 3D-NAND Flash Memory with a 28.5Gb/mm2 Areal Density and a 3.2GB/s High-Speed IO Rate
  */
 #define SLC_PROGRAM_LATENCY_NS (75000)
-#define TLC_PROGRAM_LATENCY_NS (937500)
-#define QLC_PROGRAM_LATENCY_NS (12196000)
+#define TLC_PROGRAM_LATENCY_NS (700000)
+#define QLC_PROGRAM_LATENCY_NS (700000)
 
 #define SLC_READ_LATENCY_NS (4000)
 #define TLC_READ_LATENCY_NS (32000)
@@ -75,6 +82,8 @@ struct ppa {
 	    uint64_t ch   : CH_BITS;
         uint64_t V    : 1;
         uint64_t rsv  : 8;
+        uint8_t  comp_scheme : 2;
+        uint64_t comp_size : 12;
         } g;
 
 	uint64_t ppa;
@@ -84,6 +93,7 @@ struct ppa {
 struct write_pointer {
     uint64_t ch;
     uint64_t lun;
+    uint64_t pl;
 };
 
 struct nand_cmd {
@@ -126,6 +136,13 @@ struct zns_write_cache{
     uint64_t used; 
     uint64_t cap;
     uint64_t* lpns; //identify the cached data
+    bool flush;
+    uint64_t max_comp_size;
+    uint64_t min_comp_size;
+    uint64_t avg_comp_size;
+    uint8_t  comp_scheme;
+    uint8_t max_size_idx;
+    uint8_t min_size_idx;
 };
 
 struct zns_sram{
@@ -139,7 +156,7 @@ struct zns_ssd {
     uint64_t num_plane;
     uint64_t num_blk;
     uint64_t num_page;
-
+    uint32_t num_zone;//total zone number __CMK__
     struct zns_ch *ch;
     struct write_pointer wp;
 
@@ -161,6 +178,8 @@ struct zns_ssd {
 
     uint32_t lbasz;
     uint32_t active_zone;
+    pthread_spinlock_t lock;
+
 };
 
 enum NvmeZoneAttr {
@@ -378,7 +397,9 @@ static inline void zns_aor_dec_active(NvmeNamespace *ns)
     assert(n->nr_active_zones >= 0);
 }
 
+
 void zns_ns_shutdown(NvmeNamespace *ns);
 void zns_ns_cleanup(NvmeNamespace *ns);
+
 
 #endif
